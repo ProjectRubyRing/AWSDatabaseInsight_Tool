@@ -49,6 +49,40 @@ try {
     $ui.List.Items[0].Selected = $true
     if ($ui.Preview.Image.Height -ne 230 -or $ui.Areas[$ui.AreaKey].Height -ne 230) { throw '共通グラフの再選択' }
     'PASS  画面の初期化、撮影範囲の分離、プレビュー、タブの切り替え'
+
+    if ($ui.Report.Mode -ne 'Picture' -or $ui.Graph.Visible) { throw '既定の画像モード' }
+    $ui.Mode.SelectedIndex = 1
+    if (!$ui.Graph.Visible -or $ui.Table.Enabled -or $ui.Report.Mode -ne 'Editable') { throw '共通グラフの編集' }
+
+    # OCR の代わりに固定の候補を返し、実際の編集画面を非表示で操作する。
+    function Read-InsightData {
+        param($Image, [switch]$Graph)
+        $text = if ($Graph) { "時刻`tCPU`r`n09:00`t1.2" } else { "負荷`tSQL`r`n0.8`tSELECT 1" }
+        [pscustomobject]@{ Text = $text; Colors = @() }
+    }
+    $createWindow = (Get-Command New-UiWindow).ScriptBlock
+    function New-UiWindow {
+        param($Title, $Width, $Height)
+        $window = & $createWindow $Title $Width $Height
+        $window.Opacity = 0
+        $window.ShowInTaskbar = $false
+        $window.Add_Shown({
+            $buttons = $this.Controls | Where-Object { $_ -is [Windows.Forms.Button] }
+            ($buttons | Where-Object Text -eq 'この画像から読み取る').PerformClick()
+            $inputBox = $this.Controls | Where-Object { $_ -is [Windows.Forms.TextBox] }
+            $inputBox.Text = $inputBox.Text.Replace('1.2', '1.3')
+            ($buttons | Where-Object Text -eq '反映').PerformClick()
+        })
+        return $window
+    }
+    $ui.Graph.PerformClick()
+    if ($ui.Report.Sections[0].Graph.Data.Rows[1][1] -ne '1.3' -or $ui.List.Items[1].SubItems[3].Text -ne '共通') { throw '時系列の修正・反映' }
+    $ui.Next.PerformClick()
+    $ui.Table.PerformClick()
+    if (!$ui.Report.Sections[1].Table.FromImage -or $ui.List.Items[1].SubItems[2].Text -ne '1行') { throw '表の読み取り' }
+    $ui.Mode.SelectedIndex = 0
+    if ($ui.Graph.Visible -or !$ui.Report.Sections[0].Graph -or $ui.Report.Sections[1].Pictures.Count -ne 2) { throw '切り替え時にデータが消失' }
+    'PASS  出力モード切り替え、画像からの候補の編集・反映'
 }
 finally {
     if ($ui.Preview.Image) { $ui.Preview.Image.Dispose() }

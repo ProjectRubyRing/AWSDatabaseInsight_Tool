@@ -1,6 +1,7 @@
 ﻿#requires -Version 5.1
-# Excel を起動せず、画像を元の解像度で .xlsx に格納する。
+# Excel を起動せず、画像または編集可能な表とグラフを .xlsx に格納する。
 Add-Type -AssemblyName System.Drawing, System.IO.Compression
+. (Join-Path $PSScriptRoot 'EditableReport.ps1')
 
 function New-InsightReport {
     $sections = foreach ($name in '共通グラフ', '上位の SQL', '上位の待機', '上位のホスト', '上位のユーザー', '上位のデータベース') {
@@ -8,9 +9,10 @@ function New-InsightReport {
             Name     = $name
             Pictures = [Collections.Generic.List[object]]::new()
             Table    = $null
+            Graph    = $null
         }
     }
-    [pscustomobject]@{ Instance = ''; Period = ''; Sections = $sections }
+    [pscustomobject]@{ Instance = ''; Period = ''; Sections = $sections; Mode = 'Picture' }
 }
 
 function New-InsightPicture {
@@ -31,7 +33,7 @@ function New-InsightPicture {
 }
 
 function ConvertFrom-InsightTable {
-    param([string]$Text)
+    param([string]$Text, [switch]$FromImage)
 
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     $lines = $Text.TrimEnd("`r", "`n") -split '\r\n?|\n'
@@ -54,7 +56,28 @@ function ConvertFrom-InsightTable {
         }
         $rows.Add($cells)
     }
-    [pscustomobject]@{ Rows = $rows; Text = $Text }
+    [pscustomobject]@{ Rows = $rows; Text = $Text; FromImage = [bool]$FromImage }
+}
+
+function Get-MissingInsightData {
+    param($Report)
+    $tabs = $Report.Sections[1..5]
+    if ($Report.Mode -eq 'Picture') {
+        $missing = @($tabs | Where-Object { !$_.Pictures.Count })
+        if ($missing.Count -eq 5) { throw '分析タブの画像を1枚以上追加してください。' }
+        foreach ($section in $missing) { $section.Name }
+        return
+    }
+    if ($Report.Mode -ne 'Editable') { throw '出力モードを確認してください。' }
+    if (!($tabs | Where-Object { $_.Table -or $_.Graph })) {
+        throw '分析タブで表またはグラフを1つ以上反映してください。画像だけでは再現できません。'
+    }
+    foreach ($section in $tabs) {
+        if ($section.Table) { Assert-InsightHeaders $section.Table $section.Name }
+        elseif (!$section.Graph) { $section.Name; continue }
+        else { "$($section.Name)（表）" }
+        if (!$section.Graph -and !$Report.Sections[0].Graph) { "$($section.Name)（グラフ）" }
+    }
 }
 
 function ConvertTo-CellText {
@@ -83,6 +106,11 @@ function Write-BookEntry {
 
 function Get-InsightPages {
     param($Report)
+
+    if ($Report.Mode -eq 'Editable') {
+        Get-EditablePages $Report
+        return
+    }
 
     # A4縦の印刷範囲を超えるときは次のシートに送る。画像の途中で改ページしない。
     $common = $Report.Sections[0].Pictures
@@ -248,7 +276,17 @@ function Write-InsightPackage {
     foreach ($page in Get-InsightPages $Report) {
         $index++
         $name = $page.Name
-        if ($null -eq $page.Table) {
+        if ($Report.Mode -eq 'Editable') {
+            $area = Write-EditableSheet $Archive $Report $page $index
+            if ($page.Table -and !$page.IsSource) {
+                $types += "<Override PartName='/xl/tables/table$index.xml' ContentType='$typePrefix.spreadsheetml.table+xml'/>"
+            }
+            if ($page.Graph) {
+                $types += "<Override PartName='/xl/drawings/drawing$index.xml' ContentType='$typePrefix.drawing+xml'/>"
+                $types += "<Override PartName='/xl/charts/chart$index.xml' ContentType='$typePrefix.drawingml.chart+xml'/>"
+            }
+        }
+        elseif ($null -eq $page.Table) {
             $area = Write-PictureSheet $Archive $Report $page $index $media
             if ($page.Blocks.Count) {
                 $types += "<Override PartName='/xl/drawings/drawing$index.xml' ContentType='$typePrefix.drawing+xml'/>"
@@ -280,8 +318,24 @@ function Write-InsightPackage {
 </workbook>
 "@
     Write-BookEntry $Archive 'xl/_rels/workbook.xml.rels' "<Relationships xmlns='$packageRel'>$links<Relationship Id='styles' Type='$officeRel/styles' Target='styles.xml'/></Relationships>"
+    $numFmts = $numberStyles = ''
+    $styleCount = 9
+    if ($Report.Mode -eq 'Editable') {
+        # 検証済みの桁数からのみ表示形式を生成し、入力中の書式文字を解釈させない。
+        for ($digits = 0; $digits -le 14; $digits++) {
+            $code = if ($digits) { '0.' + '0' * $digits } else { '0' }
+            $format = 164 + $digits
+            $numFmts += "<numFmt numFmtId='$format' formatCode='$code'/>"
+            foreach ($fill in 0, 4) {
+                $numberStyles += "<xf xfId='0' fontId='3' fillId='$fill' numFmtId='$format' applyNumberFormat='1' applyFont='1' applyFill='1' applyAlignment='1'><alignment horizontal='right' indent='1' vertical='center'/></xf>"
+                $styleCount++
+            }
+        }
+        $numFmts = "<numFmts count='15'>$numFmts</numFmts>"
+    }
     Write-BookEntry $Archive 'xl/styles.xml' @"
 <styleSheet xmlns="$ss">
+ $numFmts
  <fonts count="5">
   <font><sz val="11"/><name val="Calibri"/></font>
   <font><b/><sz val="16"/><color rgb="FF142E49"/><name val="Yu Gothic UI"/></font>
@@ -297,7 +351,7 @@ function Write-InsightPackage {
  </fills>
  <borders count="1"><border/></borders>
  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
- <cellXfs count="9">
+ <cellXfs count="$styleCount">
   <xf xfId="0" fontId="0" fillId="0" borderId="0" numFmtId="0"/>
   <xf xfId="0" fontId="1" applyFont="1" applyAlignment="1"><alignment vertical="center"/></xf>
   <xf xfId="0" fontId="2" applyFont="1" applyAlignment="1"><alignment vertical="center" horizontal="right"/></xf>
@@ -307,6 +361,7 @@ function Write-InsightPackage {
   <xf xfId="0" fontId="4" fillId="3" applyFill="1" applyFont="1" applyAlignment="1"><alignment vertical="center" horizontal="center" wrapText="1"/></xf>
   <xf xfId="0" fontId="3" applyFont="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
   <xf xfId="0" fontId="3" fillId="4" applyFill="1" applyFont="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+  $numberStyles
  </cellXfs>
  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>
@@ -324,9 +379,8 @@ function Export-InsightReport {
             throw 'DBインスタンスと対象期間をそれぞれ128文字以内の1行で指定してください。'
         }
     }
-    $missing = @($Report.Sections[1..5] | Where-Object { !$_.Pictures.Count })
-    if ($missing.Count -eq 5) { throw '分析タブの画像を1枚以上追加してください。' }
-    if ($missing.Count -and !$AllowIncomplete) { throw "画像が未取得です。$($missing.Name -join '、')" }
+    $missing = @(Get-MissingInsightData $Report)
+    if ($missing.Count -and !$AllowIncomplete) { throw "未取得の項目があります。$($missing -join '、')" }
     $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     if ([IO.Path]::GetExtension($target) -ine '.xlsx') { throw '保存先の拡張子は .xlsx にしてください。' }
     if ([IO.File]::Exists($target)) { throw '同名のファイルがあります。別の名前を指定してください。' }

@@ -43,6 +43,8 @@ function Test-Schema ($Path) {
 $tempDir = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))))
 $full = Join-Path $tempDir.FullName '日本語 [1].xlsx'
 $partial = Join-Path $tempDir.FullName '一部.xlsx'
+$editable = Join-Path $tempDir.FullName '再現.xlsx'
+$incomplete = Join-Path $tempDir.FullName '再現（一部）.xlsx'
 $png = Join-Path $tempDir.FullName 'test.png'
 try {
     $report = New-InsightReport
@@ -122,10 +124,74 @@ try {
     }
     finally { $zip.Dispose() }
     'PASS  ブック、明細、分割、未取得、入力検証、上書き防止'
+
+    $report.Mode = 'Editable'
+    $report.Sections[1].Table = $null
+    Assert-Rejected { Export-InsightReport $report $editable -AllowIncomplete } '反映'
+    Assert-Rejected { ConvertFrom-InsightGraph "時刻`tCPU`n09:00`t=1+1" } '半角数値'
+    Assert-Rejected { ConvertFrom-InsightGraph "時刻`tCPU`n`t1" } '時刻'
+    Assert-Rejected { ConvertFrom-InsightGraph "時刻`tCPU`n09:00`t" } '数値'
+    Assert-Rejected { ConvertFrom-InsightGraph "時刻`tCPU`tCpu`n09:00`t1`t2" } '重複'
+    Assert-Rejected { ConvertFrom-InsightGraph "時刻`t最大 vCPU`n09:00`t4" } '負荷'
+    Assert-Rejected { ConvertFrom-InsightGraph "時刻`tCPU`n09:00`t-0.2" } '半角数値'
+    Assert-Result ($null -eq (ConvertFrom-InsightGraph '')) 'グラフの削除'
+    $report.Sections[1].Table = ConvertFrom-InsightTable "AAS`tSQL`tID`t値`n1.30`t=1+2`t0001`t< 0.01`n0`tSELECT '<&>'`t123`t1234567890123456" -FromImage
+    $report.Sections[2].Graph = ConvertFrom-InsightGraph "時刻`t待機`n10:00`t1.1"
+    Assert-Rejected { Export-InsightReport $report $incomplete } 'グラフ'
+    Export-InsightReport $report $incomplete -AllowIncomplete
+    Test-Schema $incomplete
+    $zip = [IO.Compression.ZipFile]::OpenRead($incomplete)
+    try {
+        $sheet = (Read-Part $zip 'xl/worksheets/sheet1.xml').worksheet
+        Assert-Result ($sheet.sheetData.InnerText.Contains('グラフ未取得') -and $null -eq $zip.GetEntry('xl/charts/chart1.xml')) '表のみ'
+        Assert-Result ((Read-Part $zip 'xl/tables/table1.xml').table.ref -eq 'A5:D7') 'グラフなしの表位置'
+        Assert-Result ((Read-Part $zip 'xl/worksheets/sheet2.xml').worksheet.sheetData.InnerText.Contains('表未取得')) 'グラフのみ'
+        Assert-Result ($null -eq $zip.GetEntry('xl/tables/table2.xml') -and $null -eq $zip.GetEntry('xl/charts/chart3.xml')) '未取得項目'
+    }
+    finally { $zip.Dispose() }
+
+    $report.Sections[0].Graph = ConvertFrom-InsightGraph "時刻`tCPU`tIO<&>`t最大 vCPU`n09:00`t0`t1.25`t4`n09:01`t2.5`t`t4" -FromImage -Colors @('24875F','117ACA')
+    foreach ($i in 2..5) {
+        $report.Sections[$i].Table = ConvertFrom-InsightTable "負荷 (AAS)`t項目`n1.25`tテスト"
+        $report.Sections[$i].Pictures.Clear()
+    }
+    Export-InsightReport $report $editable
+    Test-Schema $editable
+    $zip = [IO.Compression.ZipFile]::OpenRead($editable)
+    try {
+        Assert-Result (@($zip.Entries | Where-Object FullName -like 'xl/media/*').Count -eq 0) '再現モードに撮影画像が混入'
+        $book = (Read-Part $zip 'xl/workbook.xml').workbook
+        Assert-Result ($book.sheets.sheet.Count -eq 7 -and $book.definedNames.definedName.Count -eq 7) '共通と個別の時系列シート'
+        $sheet = Read-Part $zip 'xl/worksheets/sheet1.xml'
+        Assert-Result (!$sheet.SelectSingleNode('//*[local-name()="f"]') -and $sheet.worksheet.sheetData.InnerText.Contains('推定値')) 'リテラル保存・推定の明示'
+        Assert-Result ($sheet.worksheet.conditionalFormatting.sqref -eq 'A19:A20') 'AASの負荷バー'
+        $cells = $sheet.worksheet.sheetData.row[-2].c
+        Assert-Result ($cells[0].t -eq 'n' -and $cells[0].v -eq '1.30' -and $cells[1].InnerText -eq '=1+2') '数値とSQL'
+        Assert-Result ($cells[2].InnerText -eq '0001' -and $cells[3].InnerText -eq '< 0.01') '先頭ゼロと比較表記'
+        Assert-Result ($sheet.worksheet.sheetData.row[-1].c[2].t -eq 'inlineStr' -and $sheet.worksheet.sheetData.row[-1].c[3].t -eq 'inlineStr') 'IDと16桁の保護'
+        Assert-Result ((Read-Part $zip 'xl/tables/table1.xml').table.autoFilter.ref -eq 'A18:D20') 'Excelテーブル'
+        foreach ($i in 1..5) {
+            $chart = (Read-Part $zip "xl/charts/chart$i.xml").chartSpace.chart.plotArea
+            Assert-Result ($chart.barChart.grouping.val -eq 'stacked') '積み上げ縦棒'
+            if ($i -eq 2) {
+                Assert-Result ($chart.barChart.ser.val.numRef.f -eq "'上位の待機 時系列'!`$B`$2:`$B`$2") '個別グラフを優先'
+                continue
+            }
+            $series = $chart.barChart.ser
+            Assert-Result ($series[0].val.numRef.f -eq "'共通グラフ 時系列'!`$B`$2:`$B`$3") '共通データ参照'
+            Assert-Result ($series[0].spPr.solidFill.srgbClr.val -eq '24875F') '元画像の色'
+            Assert-Result ($series[1].tx.strRef.strCache.pt.v -eq 'IO<&>' -and $series[1].val.numRef.numCache.pt.v -eq '1.25') '系列と欠測'
+            Assert-Result ($chart.lineChart.ser.spPr.ln.prstDash.val -eq 'dash') '最大vCPU線'
+        }
+        $source = Read-Part $zip 'xl/worksheets/sheet6.xml'
+        Assert-Result ($source.worksheet.sheetData.row[1].c[1].v -eq '0' -and !$source.SelectSingleNode('//*[@r="C3"]')) '0と空欄を区別'
+    }
+    finally { $zip.Dispose() }
+    'PASS  編集可能な表、共通・個別のグラフ、時系列参照、欠測、再現モードの検証'
     if ($OpenXmlAssembly) { 'PASS  Open XML スキーマ検証' }
 }
 finally {
-    foreach ($file in $full, $partial, $png) {
+    foreach ($file in $full, $partial, $editable, $incomplete, $png) {
         if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
     }
     $tempDir.Delete()

@@ -3,6 +3,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'Report.ps1')
+. (Join-Path $PSScriptRoot 'Recognition.ps1')
 
 function Initialize-AreaPicker {
     if ('DatabaseInsights.AreaPicker' -as [type]) { return }
@@ -182,30 +183,93 @@ function Set-UiScale {
     $Window.Width = [Math]::Min($Window.Width, $bounds.Width)
 }
 
-function Edit-InsightTable {
-    param($Owner, $Section)
-    $dialog = New-UiWindow "$($Section.Name)　明細の追加" 660 390
+function Edit-InsightData {
+    param($Owner, $Section, [switch]$Editable, [switch]$Graph, $Image)
+    $kind = if ($Graph) { 'グラフ' } elseif ($Editable) { '表' } else { '明細' }
+    $dialog = New-UiWindow "$($Section.Name)　$kind の編集" 850 410
     try {
         $dialog.StartPosition = 'CenterParent'
-        [void](New-UiControl $dialog Label "見出しを含めて表をコピーし、下に貼り付けます。1行1件、列はタブ区切りです。`r`n明細シートには文字列として保存します。空にして反映すると明細を削除します。" 16 10 628 52)
-        $editor = New-UiControl $dialog TextBox '' 16 72 628 254
+        $help = if ($Graph) {
+            "1列目は時刻、2列目以降は系列ごとの負荷（AAS）です。「最大 vCPU」列は破線になります。`r`n画像の棒の高さから求めた数値は推定値です。時刻、系列名、数値を確認してください。"
+        } elseif ($Editable) {
+            "列見出しとデータ行を読み取ります。画像をクリックすると原寸で確認できます。`r`n小数点、記号、SQL、列のずれを確認し、必要に応じて修正してください。"
+        } else {
+            "見出しを含めてコピーした表を貼り付けてください。`r`n明細シートにはすべて文字列として保存します。"
+        }
+        [void](New-UiControl $dialog Label $help 16 8 818 52)
+        $y = 64
+        $data = $Section.Table
+        if ($Graph) { $data = if ($Section.Graph) { $Section.Graph.Data } }
+        $dialog.Tag = @{ FromImage = ($null -ne $data -and $data.FromImage); Colors = @() }
+        if ($Graph -and $Section.Graph) { $dialog.Tag.Colors = $Section.Graph.Colors }
+        if ($Editable -and $Image) {
+            $preview = New-UiControl $dialog PictureBox '' 16 $y 818 198
+            $preview.Image = $Image
+            $preview.SizeMode = 'Zoom'
+            $preview.Cursor = 'Hand'
+            $preview.Add_Click({ Show-LargePicture $dialog $this.Image })
+            $y += 206
+            $read = New-UiControl $dialog Button 'この画像から読み取る' 16 $y 196 34
+            $read.Add_Click({
+                try {
+                    $dialog.UseWaitCursor = $true
+                    try { $draft = Read-InsightData $preview.Image -Graph:$Graph }
+                    finally { $dialog.UseWaitCursor = $false }
+                    $text = $draft.Text
+                    if ($editor.Text.Trim()) {
+                        if ($Graph) {
+                            if ([Windows.Forms.MessageBox]::Show($dialog, '入力欄を読み取り結果で置き換えますか？', 'グラフの読み取り', 'YesNo', 'Question', 'Button2') -ne 'Yes') { return }
+                        }
+                        else {
+                            $choice = [Windows.Forms.MessageBox]::Show($dialog, "表の末尾に追記しますか？`r`n「いいえ」で入力欄全体を置き換えます。", '表の読み取り', 'YesNoCancel', 'Question')
+                            if ($choice -eq 'Cancel') { return }
+                            if ($choice -eq 'Yes') {
+                                $parts = $text -split '\r\n', 2
+                                if (($editor.Text -split '\r\n?|\n', 2)[0] -cne $parts[0]) {
+                                    throw '列見出しが一致しません。見出しの表記や列数を確認してください。'
+                                }
+                                $text = $editor.Text.TrimEnd("`r","`n") + "`r`n" + $parts[1]
+                            }
+                        }
+                    }
+                    $editor.Text = $text
+                    $dialog.Tag.FromImage = $true
+                    $dialog.Tag.Colors = $draft.Colors
+                }
+                catch { [void][Windows.Forms.MessageBox]::Show($dialog, $_.Exception.Message, '読み取れません。直接入力や貼り付けもできます') }
+            })
+            [void](New-UiControl $dialog Label '下の入力欄に候補を表示します。内容を確認してから「反映」を押してください。' 224 $y 610 34)
+            $y += 38
+        }
+        [void](New-UiControl $dialog Label '見出し付き、列はタブ区切りで入力または貼り付けます。空にして反映すると削除します。' 16 $y 818 30)
+        $y += 32
+        $editor = New-UiControl $dialog TextBox '' 16 $y 818 234
         $editor.Multiline = $true
         $editor.WordWrap = $false
         $editor.ScrollBars = 'Both'
         $editor.AcceptsTab = $true
         $editor.MaxLength = 0
-        $editor.Height = 254
-        if ($Section.Table) { $editor.Text = $Section.Table.Text }
-        $cancel = New-UiControl $dialog Button 'キャンセル' 376 340 128 34
+        $editor.Height = 234
+        if ($data) { $editor.Text = $data.Text }
+        $y += 246
+        $dialog.ClientSize = [Drawing.Size]::new(850, $y + 50)
+        $cancel = New-UiControl $dialog Button 'キャンセル' 566 $y 128 34
         $dialog.CancelButton = $cancel
-        $apply = New-UiControl $dialog Button '反映' 516 340 128 34
+        $apply = New-UiControl $dialog Button '反映' 706 $y 128 34
         Set-PrimaryButton $apply
         $apply.Add_Click({
             try {
-                $Section.Table = ConvertFrom-InsightTable $editor.Text
+                if ($Graph) {
+                    $Section.Graph = ConvertFrom-InsightGraph $editor.Text -FromImage:$dialog.Tag.FromImage -Colors $dialog.Tag.Colors
+                }
+                else {
+                    $table = ConvertFrom-InsightTable $editor.Text -FromImage:$dialog.Tag.FromImage
+                    if ($Editable -and $table) { Assert-InsightHeaders $table $Section.Name }
+                    $Section.Table = $table
+                }
                 $dialog.DialogResult = 'OK'
             }
-            catch { [void][Windows.Forms.MessageBox]::Show($dialog, $_.Exception.Message, '表の形式を確認してください') }
+            catch { [void][Windows.Forms.MessageBox]::Show($dialog, $_.Exception.Message, '入力形式を確認してください') }
         })
         Set-UiScale $dialog
         return ($dialog.ShowDialog($Owner) -eq 'OK')
@@ -232,11 +296,22 @@ function Show-LargePicture {
 
 function Update-InsightPreview {
     param($Ui)
+    $editable = $Ui.Report.Mode -eq 'Editable'
     $section = $Ui.Report.Sections[$Ui.Index]
     $item = $Ui.List.Items[$Ui.Index]
     $item.SubItems[1].Text = [string]$section.Pictures.Count
     $item.SubItems[2].Text = if ($section.Table) { "$($section.Table.Rows.Count - 1)行" } else { '―' }
     $Ui.Table.Enabled = $Ui.Index -gt 0
+    $Ui.Table.Text = if ($editable) { '表を編集…' } else { '明細を貼付…' }
+    $Ui.Graph.Visible = $editable
+    $Ui.List.Columns[2].Text = if ($editable) { '表' } else { '明細' }
+    $Ui.List.Columns[3].Width = if ($editable) { [Math]::Max(52, [int]($Ui.List.ClientSize.Width * 0.19)) } else { 0 }
+    $Ui.List.Columns[0].Width = $Ui.List.ClientSize.Width - $Ui.List.Columns[1].Width - $Ui.List.Columns[2].Width - $Ui.List.Columns[3].Width - 5
+    foreach ($i in 0..5) {
+        $tab = $Ui.Report.Sections[$i]
+        $Ui.List.Items[$i].SubItems[3].Text = if ($tab.Graph) { "$($tab.Graph.Data.Rows.Count - 1)点" }
+            elseif ($i -gt 0 -and $Ui.Report.Sections[0].Graph) { '共通' } else { '―' }
+    }
     $Ui.Next.Enabled = $Ui.Index -lt 5
     $Ui.AreaKey = if ($Ui.Index -eq 0) { 'Graph' } else { 'Tabs' }
     $Ui.Repeat.Enabled = !$Ui.Areas[$Ui.AreaKey].IsEmpty
@@ -259,7 +334,11 @@ function Update-InsightPreview {
         finally { $stream.Dispose() }
         $Ui.Caption.Text += "　$($Ui.PictureIndex + 1) / $($section.Pictures.Count)　　$($pic.Width) × $($pic.Height) px"
     }
-    $Ui.Hint.Text = if ($Ui.Index -eq 0 -and $section.Pictures.Count) {
+    $Ui.Hint.Text = if ($editable -and $Ui.Index -eq 0) {
+        '軸と凡例を含む積み上げ縦棒を撮影し、「グラフを編集」で画像から読み取るか時系列を貼り付けます。反映したグラフを各タブで共用します。'
+    } elseif ($editable) {
+        '見出しと表を撮影後、「表を編集」で読み取って反映します。個別のグラフも別に撮影して反映できます。画像の追加・削除だけでは表やグラフは変わりません。'
+    } elseif ($Ui.Index -eq 0 -and $section.Pictures.Count) {
         '共通グラフを登録しました。「次の項目へ」を押し、AWSで「上位の SQL」の表を表示してください。'
     } elseif ($Ui.Index -eq 0) {
         '上段のグラフと凡例を1枚撮影します。各タブにグラフも含めて撮る場合は「次の項目へ」で省略します。'
@@ -276,6 +355,7 @@ function Add-SectionImage {
         $pictures.Clear()
     }
     $pictures.Add($Picture)
+    $Ui.PicturesChanged = $true
     $Ui.Dirty = $true
     $Ui.PictureIndex = $pictures.Count - 1
     Update-InsightPreview $Ui
@@ -287,10 +367,9 @@ function Save-InsightBook {
     $report.Instance = $Ui.Instance.Text.Trim()
     $report.Period = $Ui.Period.Text.Trim()
     if (!$report.Instance -or !$report.Period) { throw 'DBインスタンスと対象期間（タイムゾーンを含む）を入力してください。' }
-    $missing = @($report.Sections[1..5] | Where-Object { !$_.Pictures.Count })
-    if ($missing.Count -eq 5) { throw '先に分析タブの画像を追加してください。' }
+    $missing = @(Get-MissingInsightData $report)
     if ($missing.Count) {
-        $message = "次のタブには画像がありません。`r`n$($missing.Name -join '、')`r`n`r`n該当シートに「未取得」と明記して保存しますか？"
+        $message = "次の項目を取得していません。`r`n$($missing -join '、')`r`n`r`n該当シートに「未取得」と明記して保存しますか？"
         if ([Windows.Forms.MessageBox]::Show($Ui.Form, $message, '未取得のタブがあります', 'YesNo', 'Warning', 'Button2') -ne 'Yes') { return }
     }
     $saveAs = [Windows.Forms.SaveFileDialog]::new()
@@ -303,7 +382,10 @@ function Save-InsightBook {
         $Ui.Form.UseWaitCursor = $true
         try { Export-InsightReport $report $saveAs.FileName -AllowIncomplete:($missing.Count -gt 0) }
         finally { $Ui.Form.UseWaitCursor = $false }
-        $Ui.Dirty = $false
+        # 一方のモードで保存しても、もう一方にしか含まれない未保存の入力は残る。
+        if ($report.Mode -eq 'Picture') { $Ui.PicturesChanged = $false }
+        else { $Ui.GraphsChanged = $false }
+        $Ui.Dirty = $Ui.PicturesChanged -or $Ui.GraphsChanged
         if ([Windows.Forms.MessageBox]::Show($Ui.Form, "保存しました。`r`n$($saveAs.FileName)`r`n`r`nブックを開きますか？", '保存完了', 'YesNo', 'Information') -eq 'Yes') {
             try { Invoke-Item -LiteralPath $saveAs.FileName }
             catch { [void][Windows.Forms.MessageBox]::Show($Ui.Form, $_.Exception.Message, '保存済みですが、ブックを開けませんでした') }
@@ -313,10 +395,11 @@ function Save-InsightBook {
 }
 
 function New-InsightWindow {
-    $form = New-UiWindow 'Database Insights    /    DB 負荷分析' 752 526
+    $form = New-UiWindow 'Database Insights    /    DB 負荷分析' 752 566
     $ui = @{
         Form = $form; Report = New-InsightReport
         Index = 0; PictureIndex = 0; Dirty = $false
+        PicturesChanged = $false; GraphsChanged = $false
         Areas = @{ Graph = [Drawing.Rectangle]::Empty; Tabs = [Drawing.Rectangle]::Empty }
     }
     $heading = New-UiControl $form Label 'DB 負荷分析を Excel に保存' 18 10 480 36
@@ -332,8 +415,14 @@ function New-InsightWindow {
     $ui.Instance.MaxLength = $ui.Period.MaxLength = 128
     $ui.Instance.Add_TextChanged({ $ui.Dirty = $true })
     $ui.Period.Add_TextChanged({ $ui.Dirty = $true })
-    $ui.Hint = New-UiControl $form Label '' 18 112 716 43
-    $ui.List = New-UiControl $form ListView '' 18 160 264 204
+    [void](New-UiControl $form Label '出力モード' 18 118 86 30)
+    $ui.Mode = New-UiControl $form ComboBox '' 106 119 210 30
+    $ui.Mode.DropDownStyle = 'DropDownList'
+    $ui.Mode.Items.AddRange(@('画像を貼り付ける', '表・グラフを再現'))
+    $ui.Mode.SelectedIndex = 0
+    $ui.ModeNote = New-UiControl $form Label '画像と、貼り付けた明細を保存します。' 330 116 404 34
+    $ui.Hint = New-UiControl $form Label '' 18 152 716 43
+    $ui.List = New-UiControl $form ListView '' 18 200 352 204
     $ui.List.View = 'Details'
     $ui.List.HeaderStyle = 'Nonclickable'
     $ui.List.FullRowSelect = $true
@@ -342,30 +431,44 @@ function New-InsightWindow {
     $ui.List.BorderStyle = 'FixedSingle'
     [void]$ui.List.Columns.Add('出力項目', 155)
     [void]$ui.List.Columns.Add('画像', 45)
-    [void]$ui.List.Columns.Add('明細', 60)
+    [void]$ui.List.Columns.Add('明細', 66)
+    [void]$ui.List.Columns.Add('時系列', 0)
     foreach ($section in $ui.Report.Sections) {
         $entry = $ui.List.Items.Add($section.Name)
         [void]$entry.SubItems.Add('0')
         [void]$entry.SubItems.Add('―')
+        [void]$entry.SubItems.Add('―')
     }
-    $ui.Next = New-UiControl $form Button '次の項目へ' 18 372 128 33
-    $ui.Table = New-UiControl $form Button '明細を貼付…' 154 372 128 33
-    $ui.Caption = New-UiControl $form Label '' 300 155 434 26
-    $ui.Preview = New-UiControl $form PictureBox '' 300 184 434 180
+    $ui.Next = New-UiControl $form Button '次の項目へ' 18 412 106 33
+    $ui.Table = New-UiControl $form Button '明細を貼付…' 130 412 112 33
+    $ui.Graph = New-UiControl $form Button 'グラフを編集…' 248 412 122 33
+    $ui.Caption = New-UiControl $form Label '' 384 195 350 26
+    $ui.Preview = New-UiControl $form PictureBox '' 384 224 350 180
     $ui.Preview.SizeMode = 'Zoom'
     $ui.Preview.BackColor = [Drawing.Color]::FromArgb(223, 232, 240)
     $ui.Preview.Cursor = 'Hand'
-    $ui.PrevImage = New-UiControl $form Button '前の画像' 300 372 88 33
-    $ui.NextImage = New-UiControl $form Button '次の画像' 394 372 88 33
-    $ui.Remove = New-UiControl $form Button 'この画像を削除' 604 372 130 33
-    [void](New-UiControl $form Label 'ドラッグで範囲を指定します。Esc で中止、プレビューをクリックすると原寸で確認できます。' 18 413 716 33)
-    $ui.Capture = New-UiControl $form Button '範囲を選んで撮影' 18 456 178 46
-    $ui.Repeat = New-UiControl $form Button '同じ範囲で撮影' 206 456 166 46
-    $import = New-UiControl $form Button 'PNG を追加…' 382 456 134 46
-    $save = New-UiControl $form Button 'Excel に保存…' 556 456 178 46
+    $ui.PrevImage = New-UiControl $form Button '前の画像' 384 412 88 33
+    $ui.NextImage = New-UiControl $form Button '次の画像' 478 412 88 33
+    $ui.Remove = New-UiControl $form Button 'この画像を削除' 604 412 130 33
+    [void](New-UiControl $form Label 'ドラッグで範囲を指定します。Esc で中止、プレビューをクリックすると原寸で確認できます。' 18 453 716 33)
+    $ui.Capture = New-UiControl $form Button '範囲を選んで撮影' 18 496 178 46
+    $ui.Repeat = New-UiControl $form Button '同じ範囲で撮影' 206 496 166 46
+    $import = New-UiControl $form Button 'PNG を追加…' 382 496 134 46
+    $save = New-UiControl $form Button 'Excel に保存…' 556 496 178 46
     Set-PrimaryButton $ui.Capture
     Set-PrimaryButton $save
 
+    $ui.Mode.Add_SelectedIndexChanged({
+        if ($this.SelectedIndex -eq 1) {
+            $ui.Report.Mode = 'Editable'
+            $ui.ModeNote.Text = '反映した表・グラフを保存します。画像は含みません。'
+        }
+        else {
+            $ui.Report.Mode = 'Picture'
+            $ui.ModeNote.Text = '画像と明細を保存します。時系列は含みません。'
+        }
+        Update-InsightPreview $ui
+    })
     $ui.List.Add_SelectedIndexChanged({
         if ($this.SelectedIndices.Count) {
             $ui.Index = $this.SelectedIndices[0]
@@ -384,17 +487,23 @@ function New-InsightWindow {
     $ui.Remove.Add_Click({
         if ([Windows.Forms.MessageBox]::Show($ui.Form, '表示中の画像を削除しますか？', '画像の削除', 'YesNo', 'Question', 'Button2') -eq 'Yes') {
             $ui.Report.Sections[$ui.Index].Pictures.RemoveAt($ui.PictureIndex)
+            $ui.PicturesChanged = [bool]($ui.Report.Sections | Where-Object { $_.Pictures.Count })
             $ui.PictureIndex = [Math]::Max(0, $ui.PictureIndex - 1)
             $ui.Dirty = $true
             Update-InsightPreview $ui
         }
     })
-    $ui.Table.Add_Click({
-        if (Edit-InsightTable $ui.Form $ui.Report.Sections[$ui.Index]) {
+    $edit = {
+        if (Edit-InsightData $ui.Form $ui.Report.Sections[$ui.Index] -Editable:($ui.Report.Mode -eq 'Editable') -Graph:($this -eq $ui.Graph) -Image $ui.Preview.Image) {
+            if ($this -eq $ui.Graph) {
+                $ui.GraphsChanged = [bool]($ui.Report.Sections | Where-Object { $_.Graph })
+            }
             $ui.Dirty = $true
             Update-InsightPreview $ui
         }
-    })
+    }
+    $ui.Table.Add_Click($edit)
+    $ui.Graph.Add_Click($edit)
     $shoot = {
         try {
             $area = if ($this -eq $ui.Repeat) { $ui.Areas[$ui.AreaKey] } else { [Drawing.Rectangle]::Empty }
@@ -423,13 +532,18 @@ function New-InsightWindow {
     })
     $form.Add_Shown({
         $size = $ui.List.ClientSize.Width - 4
-        $ui.List.Columns[0].Width = [int]($size * 0.58)
-        $ui.List.Columns[1].Width = [int]($size * 0.17)
-        $ui.List.Columns[2].Width = [int]($size * 0.25)
+        $ui.List.Columns[1].Width = [int]($size * 0.13)
+        $ui.List.Columns[2].Width = [int]($size * 0.19)
         $ui.List.Items[0].Selected = $true
     })
     $form.Add_FormClosing({
-        if ($ui.Dirty -and [Windows.Forms.MessageBox]::Show($ui.Form, '保存していない内容が失われます。終了しますか？', '終了の確認', 'YesNo', 'Warning', 'Button2') -ne 'Yes') {
+        $warning = '保存していない内容が失われます。終了しますか？'
+        if ($ui.PicturesChanged -and $ui.Report.Mode -eq 'Editable') {
+            $warning = "再現モードのブックには元画像が含まれません。`r`n$warning"
+        } elseif ($ui.GraphsChanged -and $ui.Report.Mode -eq 'Picture') {
+            $warning = "画像モードのブックには時系列が含まれません。`r`n$warning"
+        }
+        if ($ui.Dirty -and [Windows.Forms.MessageBox]::Show($ui.Form, $warning, '終了の確認', 'YesNo', 'Warning', 'Button2') -ne 'Yes') {
             $_.Cancel = $true
         }
     })
