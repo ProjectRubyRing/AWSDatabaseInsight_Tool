@@ -83,6 +83,45 @@ try {
     $ui.Mode.SelectedIndex = 0
     if ($ui.Graph.Visible -or !$ui.Report.Sections[0].Graph -or $ui.Report.Sections[1].Pictures.Count -ne 2) { throw '切り替え時にデータが消失' }
     'PASS  出力モード切り替え、画像からの候補の編集・反映'
+
+    # Both モード、画像順序入れ替え、一括読み取り、表形式グリッド変換の検証
+    $ui.Mode.SelectedIndex = 2
+    if ($ui.Report.Mode -ne 'Both' -or !$ui.Graph.Visible -or !$ui.AutoRead.Visible -or !$ui.AutoRead.Enabled) { throw '再現＋元画像モードの初期化' }
+
+    # 画像順序入れ替え（上位の SQL に異なるサイズの画像を2枚並べて入れ替え）
+    $ui.List.Items[1].Selected = $true
+    $ui.Report.Sections[1].Pictures.Clear()
+    $b1 = [Drawing.Bitmap]::new(200, 100); $b2 = [Drawing.Bitmap]::new(200, 160)
+    try {
+        $ui.Report.Sections[1].Pictures.Add((New-InsightPicture $b1))
+        $ui.Report.Sections[1].Pictures.Add((New-InsightPicture $b2))
+    }
+    finally { $b1.Dispose(); $b2.Dispose() }
+    $ui.PictureIndex = 1
+    Update-InsightPreview $ui
+    $ui.MoveLeft.PerformClick()
+    if ($ui.PictureIndex -ne 0 -or $ui.Report.Sections[1].Pictures[0].Height -ne 160) { throw '画像の左移動' }
+    $ui.MoveRight.PerformClick()
+    if ($ui.PictureIndex -ne 1 -or $ui.Report.Sections[1].Pictures[1].Height -ne 160) { throw '画像の右移動' }
+
+    # 一括読み取り（未反映スキップ・複数画像結合・上書き再読み取り）
+    $ui.Report.Sections[0].Graph = $null
+    $ui.Report.Sections[2].Table = $null
+    $summary1 = Import-AllInsightImages $ui.Report
+    if (!$ui.Report.Sections[0].Graph -or !$ui.Report.Sections[2].Table -or !($summary1.Skipped -contains '上位の SQL')) { throw '一括読み取りの未反映対象とスキップ' }
+    $summary2 = Import-AllInsightImages $ui.Report -Overwrite
+    if ($ui.Report.Sections[1].Table.Rows.Count -ne 3 -or !($summary2.Succeeded | Where-Object { $_ -like '上位の SQL*' })) { throw '一括読み取りの複数画像追記と上書き' }
+
+    # 表形式グリッドの双方向変換
+    $grid = [Windows.Forms.DataGridView]::new()
+    try {
+        if (!(Sync-TextToGrid $grid "負荷`tSQL`r`n1.20`tSELECT 1")) { throw 'グリッド読み込み失敗' }
+        $grid.Rows[0].Cells[1].Value = 'SELECT 2'
+        $roundTrip = ConvertFrom-GridToText $grid
+        if ($roundTrip -cne "負荷`tSQL`r`n1.20`tSELECT 2") { throw "グリッド書き戻し失敗: $roundTrip" }
+    }
+    finally { $grid.Dispose() }
+    'PASS  Bothモード、画像並び替え、一括読み取り、表形式グリッド変換の検証'
 }
 finally {
     if ($ui.Preview.Image) { $ui.Preview.Image.Dispose() }

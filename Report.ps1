@@ -15,6 +15,107 @@ function New-InsightReport {
     [pscustomobject]@{ Instance = ''; Period = ''; Sections = $sections; Mode = 'Picture' }
 }
 
+function ConvertTo-ColumnName {
+    param([int]$ColumnIndex)
+    if ($ColumnIndex -lt 1) { throw "列番号が不正です: $ColumnIndex" }
+    $name = ''
+    $n = $ColumnIndex
+    while ($n -gt 0) {
+        $n--
+        $name = [char](65 + ($n % 26)) + $name
+        $n = [int][Math]::Floor($n / 26)
+    }
+    return $name
+}
+
+function Initialize-SheetUtil {
+    if ('DatabaseInsights.SheetUtil' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace DatabaseInsights {
+    public static class SheetUtil {
+        static readonly Regex EscPattern = new Regex("_(?=[xX][0-9A-Fa-f]{4}_)", RegexOptions.Compiled);
+
+        public static int DisplayWidth(string text) {
+            if (string.IsNullOrEmpty(text)) return 0;
+            int max = 0, cur = 0;
+            for (int i = 0; i < text.Length; i++) {
+                char c = text[i];
+                if (c == '\r' || c == '\n') {
+                    if (cur > max) max = cur;
+                    cur = 0;
+                } else {
+                    cur += (c > 0x7f) ? 2 : 1;
+                }
+            }
+            return cur > max ? cur : max;
+        }
+
+        public static double WrappedRowHeight(string[] row, int[] widths, double baseHeight) {
+            int maxLines = 1;
+            for (int i = 0; i < row.Length; i++) {
+                string text = row[i];
+                if (string.IsNullOrEmpty(text)) continue;
+                int usable = widths[i] - 4;
+                if (usable < 8) usable = 8;
+                int lines = 0, cur = 0;
+                for (int k = 0; k < text.Length; k++) {
+                    char c = text[k];
+                    if (c == '\r') {
+                        lines += Math.Max(1, (cur + usable - 1) / usable);
+                        cur = 0;
+                        if (k + 1 < text.Length && text[k + 1] == '\n') k++;
+                    } else if (c == '\n') {
+                        lines += Math.Max(1, (cur + usable - 1) / usable);
+                        cur = 0;
+                    } else {
+                        cur += (c > 0x7f) ? 2 : 1;
+                    }
+                }
+                lines += Math.Max(1, (cur + usable - 1) / usable);
+                if (lines > maxLines) maxLines = lines;
+            }
+            if (maxLines <= 1) return baseHeight;
+            return Math.Min(160.0, Math.Round(baseHeight + (maxLines - 1) * 15.0, 1));
+        }
+
+        public static string EscapeCellText(string text) {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            if (text.IndexOf('_') >= 0) text = EscPattern.Replace(text, "_x005F_");
+            var sb = new StringBuilder(text.Length + 8);
+            for (int i = 0; i < text.Length; i++) {
+                char c = text[i];
+                switch (c) {
+                    case '&': sb.Append("&amp;"); break;
+                    case '<': sb.Append("&lt;"); break;
+                    case '>': sb.Append("&gt;"); break;
+                    case '"': sb.Append("&quot;"); break;
+                    case '\'': sb.Append("&apos;"); break;
+                    default: sb.Append(c); break;
+                }
+            }
+            return sb.ToString();
+        }
+    }
+}
+'@
+}
+
+function Get-DisplayTextWidth {
+    param([string]$Text)
+    Initialize-SheetUtil
+    [DatabaseInsights.SheetUtil]::DisplayWidth($Text)
+}
+
+function Get-WrappedRowHeight {
+    param([string[]]$Row, [int[]]$Widths, [double]$BaseHeight = 21.0)
+    Initialize-SheetUtil
+    [DatabaseInsights.SheetUtil]::WrappedRowHeight($Row, $Widths, $BaseHeight)
+}
+
 function New-InsightPicture {
     param([Parameter(Mandatory)][Drawing.Image]$Image)
 
@@ -27,7 +128,11 @@ function New-InsightPicture {
         $bitmap = [Drawing.Bitmap]::new($Image)
         try { $bitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png) }
         finally { $bitmap.Dispose() }
-        [pscustomobject]@{ Width = $Image.Width; Height = $Image.Height; Bytes = $stream.ToArray() }
+        $bytes = $stream.ToArray()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)) }
+        finally { $sha.Dispose() }
+        [pscustomobject]@{ Width = $Image.Width; Height = $Image.Height; Bytes = $bytes; Hash = $hash }
     }
     finally { $stream.Dispose() }
 }
@@ -36,7 +141,7 @@ function ConvertFrom-InsightTable {
     param([string]$Text, [switch]$FromImage)
 
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    $lines = $Text.TrimEnd("`r", "`n") -split '\r\n?|\n'
+    $lines = $Text.TrimStart("`r", "`n").TrimEnd("`r", "`n") -split '\r\n?|\n'
     if ($lines.Count -lt 2 -or $lines.Count -gt 10001) {
         throw '先頭の見出しとデータ行（1～10,000行）をまとめて貼り付けてください。'
     }
@@ -59,6 +164,22 @@ function ConvertFrom-InsightTable {
     [pscustomobject]@{ Rows = $rows; Text = $Text; FromImage = [bool]$FromImage }
 }
 
+function Remove-DuplicateTableRows {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return [pscustomobject]@{ Text = $Text; Removed = 0 } }
+    $lines = $Text.TrimStart("`r", "`n").TrimEnd("`r", "`n") -split '\r\n?|\n'
+    if ($lines.Count -lt 2) { return [pscustomobject]@{ Text = $Text; Removed = 0 } }
+    $kept = [Collections.Generic.List[string]]::new()
+    $kept.Add($lines[0])
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $removed = 0
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ($seen.Add($lines[$i])) { $kept.Add($lines[$i]) }
+        else { $removed++ }
+    }
+    [pscustomobject]@{ Text = ($kept -join "`r`n"); Removed = $removed }
+}
+
 function Get-MissingInsightData {
     param($Report)
     $tabs = $Report.Sections[1..5]
@@ -68,28 +189,48 @@ function Get-MissingInsightData {
         foreach ($section in $missing) { $section.Name }
         return
     }
-    if ($Report.Mode -ne 'Editable') { throw '出力モードを確認してください。' }
-    if (!($tabs | Where-Object { $_.Table -or $_.Graph })) {
-        throw '分析タブで表またはグラフを1つ以上反映してください。画像だけでは再現できません。'
+    if ($Report.Mode -eq 'Editable') {
+        if (!($tabs | Where-Object { $_.Table -or $_.Graph })) {
+            throw '分析タブで表またはグラフを1つ以上反映してください。画像だけでは再現できません。'
+        }
+        foreach ($section in $tabs) {
+            if ($section.Table) { Assert-InsightHeaders $section.Table $section.Name }
+            elseif (!$section.Graph) { $section.Name; continue }
+            else { "$($section.Name)（表）" }
+            if (!$section.Graph -and !$Report.Sections[0].Graph) { "$($section.Name)（グラフ）" }
+        }
+        return
     }
-    foreach ($section in $tabs) {
-        if ($section.Table) { Assert-InsightHeaders $section.Table $section.Name }
-        elseif (!$section.Graph) { $section.Name; continue }
-        else { "$($section.Name)（表）" }
-        if (!$section.Graph -and !$Report.Sections[0].Graph) { "$($section.Name)（グラフ）" }
+    if ($Report.Mode -eq 'Both') {
+        if (!($tabs | Where-Object { $_.Table -or $_.Graph -or $_.Pictures.Count })) {
+            throw '分析タブに表・グラフ・画像のいずれかを1つ以上追加してください。'
+        }
+        foreach ($section in $tabs) {
+            if ($section.Table) { Assert-InsightHeaders $section.Table $section.Name }
+            $hasEdit = ($null -ne $section.Table) -or ($null -ne $section.Graph)
+            $hasPic = $section.Pictures.Count -gt 0
+            if (!$hasEdit -and !$hasPic) { $section.Name; continue }
+            if (!$section.Table) { "$($section.Name)（表）" }
+            if (!$section.Graph -and !$Report.Sections[0].Graph) { "$($section.Name)（グラフ）" }
+            if (!$hasPic) { "$($section.Name)（画像）" }
+        }
+        return
     }
+    throw '出力モードを確認してください。'
 }
 
 function ConvertTo-CellText {
     param([string]$Text)
     # Excel が _xHHHH_ を制御文字に展開しないようにする。
-    [Security.SecurityElement]::Escape(($Text -creplace '_(?=[xX][0-9A-Fa-f]{4}_)', '_x005F_'))
+    if (!('DatabaseInsights.SheetUtil' -as [type])) { Initialize-SheetUtil }
+    [DatabaseInsights.SheetUtil]::EscapeCellText($Text)
 }
 
 function New-TextCell {
     param([string]$Ref, [string]$Text, [int]$Style)
     # SQL や識別子は必ずリテラル。外部の文字列を数式として挿入しない。
-    '<c r="{0}" s="{1}" t="inlineStr"><is><t xml:space="preserve">{2}</t></is></c>' -f $Ref, $Style, (ConvertTo-CellText $Text)
+    if (!('DatabaseInsights.SheetUtil' -as [type])) { Initialize-SheetUtil }
+    '<c r="{0}" s="{1}" t="inlineStr"><is><t xml:space="preserve">{2}</t></is></c>' -f $Ref, $Style, [DatabaseInsights.SheetUtil]::EscapeCellText($Text)
 }
 
 function Write-BookEntry {
@@ -104,14 +245,8 @@ function Write-BookEntry {
     finally { $stream.Dispose() }
 }
 
-function Get-InsightPages {
-    param($Report)
-
-    if ($Report.Mode -eq 'Editable') {
-        Get-EditablePages $Report
-        return
-    }
-
+function Get-PicturePages {
+    param($Report, [string]$Suffix = '')
     # A4縦の印刷範囲を超えるときは次のシートに送る。画像の途中で改ページしない。
     $common = $Report.Sections[0].Pictures
     foreach ($section in $Report.Sections[1..5]) {
@@ -120,29 +255,46 @@ function Get-InsightPages {
         $page = 1
         $blocks = [Collections.Generic.List[object]]::new()
         $top = 0
-        $name = $section.Name
+        $baseName = if ($Suffix) { "$($section.Name) $Suffix" } else { $section.Name }
+        $name = $baseName
         foreach ($picture in $pictures) {
             $scale = [Math]::Min(1160.0 / $picture.Width, 1400.0 / $picture.Height)
             $height = [int][Math]::Round($picture.Height * $scale)
             if ($top + $height -gt 1420) {
-                [pscustomobject]@{ Name = $name; Blocks = $blocks; Height = $top; Table = $null }
+                [pscustomobject]@{ Kind = 'Picture'; Name = $name; Blocks = $blocks; Height = $top; Table = $null; Graph = $null; IsSource = $false }
                 $page++
-                $name = "$($section.Name) ($page)"
+                $name = if ($Suffix) { "$($section.Name) ($Suffix$page)" } else { "$($section.Name) ($page)" }
                 $blocks = [Collections.Generic.List[object]]::new()
                 $top = 0
             }
             $blocks.Add([pscustomobject]@{
-                Image = $picture; Top = $top
-                Width = [int][Math]::Round($picture.Width * $scale)
+                Image  = $picture; Top = $top
+                Width  = [int][Math]::Round($picture.Width * $scale)
                 Height = $height
             })
             $top += $height + 12
         }
-        [pscustomobject]@{ Name = $name; Blocks = $blocks; Height = $top; Table = $null }
+        [pscustomobject]@{ Kind = 'Picture'; Name = $name; Blocks = $blocks; Height = $top; Table = $null; Graph = $null; IsSource = $false }
     }
+}
+
+function Get-InsightPages {
+    param($Report)
+
+    if ($Report.Mode -eq 'Editable') {
+        Get-EditablePages $Report
+        return
+    }
+    if ($Report.Mode -eq 'Both') {
+        Get-EditablePages $Report
+        Get-PicturePages $Report -Suffix '画像'
+        return
+    }
+
+    Get-PicturePages $Report
     foreach ($section in $Report.Sections[1..5]) {
         if ($null -ne $section.Table) {
-            [pscustomobject]@{ Name = "$($section.Name) 明細"; Table = $section.Table }
+            [pscustomobject]@{ Kind = 'Detail'; Name = "$($section.Name) 明細"; Table = $section.Table; Graph = $null; IsSource = $false }
         }
     }
 }
@@ -164,24 +316,32 @@ function Write-PictureSheet {
         $id = 0
         foreach ($block in $Page.Blocks) {
             $id++
-            if (!$Media.ContainsKey($block.Image)) {
+            $mediaKey = if ($block.Image.PSObject.Properties['Hash'] -and $block.Image.Hash) {
+                $block.Image.Hash
+            } else {
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { [BitConverter]::ToString($sha.ComputeHash($block.Image.Bytes)) }
+                finally { $sha.Dispose() }
+            }
+            if (!$Media.ContainsKey($mediaKey)) {
                 $mediaId = $Media.Count + 1
-                $Media[$block.Image] = $mediaId
+                $Media[$mediaKey] = $mediaId
                 Write-BookEntry $Archive "xl/media/image$mediaId.png" $block.Image.Bytes
             }
-            $mediaId = $Media[$block.Image]
+            $mediaId = $Media[$mediaKey]
             [void]$links.Append("<Relationship Id='rId$id' Type='$officeRel/image' Target='../media/image$mediaId.png'/>")
             # 1px = 9525 EMU (96dpi)。行の途中から配置し、スクロールした続きの余白を揃える。
             $row = 4 + [int][Math]::Floor($block.Top / 20.0)
             $offset = ($block.Top % 20) * 9525
             $cx = $block.Width * 9525
             $cy = $block.Height * 9525
+            $safeName = [Security.SecurityElement]::Escape("$name $id")
             [void]$anchors.Append(@"
 <xdr:oneCellAnchor>
  <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>$row</xdr:row><xdr:rowOff>$offset</xdr:rowOff></xdr:from>
  <xdr:ext cx="$cx" cy="$cy"/>
  <xdr:pic>
-  <xdr:nvPicPr><xdr:cNvPr id="$id" name="$name $id"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>
+  <xdr:nvPicPr><xdr:cNvPr id="$id" name="$safeName"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>
   <xdr:blipFill><a:blip r:embed="rId$id"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>
   <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$cx" cy="$cy"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
  </xdr:pic><xdr:clientData/>
@@ -222,29 +382,32 @@ function Write-PictureSheet {
 
 function Write-DetailSheet {
     param($Archive, $Page, $Index)
+    Initialize-SheetUtil
     $rows = $Page.Table.Rows
     $count = $rows[0].Count
-    $end = [char](64 + $count)
+    $colNames = @(for ($i = 0; $i -lt $count; $i++) { ConvertTo-ColumnName ($i + 1) })
+    $end = $colNames[$count - 1]
     $widths = [int[]]::new($count)
     # 画面上の表記（桁、先頭のゼロ、< 0.01 など）を明細にも残す。
     foreach ($row in $rows) {
         for ($i = 0; $i -lt $count; $i++) {
-            $length = ($row[$i] -replace '[^\x00-\x7f]', 'xx').Length
+            $length = [DatabaseInsights.SheetUtil]::DisplayWidth($row[$i])
             $widths[$i] = [Math]::Max($widths[$i], [Math]::Min(84, [Math]::Max(18, $length + 6)))
         }
     }
     $columns = for ($i = 0; $i -lt $count; $i++) {
         '<col min="{0}" max="{0}" width="{1}" customWidth="1"/>' -f ($i + 1), $widths[$i]
     }
-    $data = [Text.StringBuilder]::new()
+    $data = [Text.StringBuilder]::new($rows.Count * $count * 48)
     $n = 0
     foreach ($row in $rows) {
         $n++
         $style = if ($n -eq 1) { 6 } else { 7 + $n % 2 }
-        [void]$data.Append("<row r='$n'>")
+        $ht = if ($n -eq 1) { 25.0 } else { [DatabaseInsights.SheetUtil]::WrappedRowHeight($row, $widths, 21.0) }
+        $rowAttr = if ($ht -ne 21.0) { " ht='$ht' customHeight='1'" } else { '' }
+        [void]$data.Append("<row r='$n'$rowAttr>")
         for ($i = 0; $i -lt $count; $i++) {
-            $ref = [string][char](65 + $i) + $n
-            [void]$data.Append((New-TextCell $ref $row[$i] $style))
+            [void]$data.Append('<c r="').Append($colNames[$i]).Append($n).Append('" s="').Append($style).Append('" t="inlineStr"><is><t xml:space="preserve">').Append([DatabaseInsights.SheetUtil]::EscapeCellText($row[$i])).Append('</t></is></c>')
         }
         [void]$data.Append('</row>')
     }
@@ -253,7 +416,7 @@ function Write-DetailSheet {
  <sheetPr><tabColor rgb="FF7296AF"/><pageSetUpPr fitToPage="1"/></sheetPr>
  <dimension ref="A1:$end$n"/>
  <sheetViews><sheetView workbookViewId="0" showGridLines="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
- <sheetFormatPr defaultRowHeight="21"/>
+ <sheetFormatPr defaultRowHeight="21" customHeight="1"/>
  <cols>$columns</cols><sheetData>$data</sheetData>
  <autoFilter ref="A1:$end$n"/>
  $margins
@@ -265,40 +428,53 @@ function Write-DetailSheet {
 
 function Write-InsightPackage {
     param($Archive, $Report)
+    Initialize-SheetUtil
     $ss = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
     $officeRel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
     $packageRel = 'http://schemas.openxmlformats.org/package/2006/relationships'
     $margins = '<pageMargins left="0.25" right="0.25" top="0.3" bottom="0.3" header="0.1" footer="0.1"/>'
     $typePrefix = 'application/vnd.openxmlformats-officedocument'
     $media = @{}
-    $sheets = $links = $areas = $types = ''
+    $sheets = [Text.StringBuilder]::new()
+    $links = [Text.StringBuilder]::new()
+    $areas = [Text.StringBuilder]::new()
+    $types = [Text.StringBuilder]::new()
     $index = 0
+    $hasEditable = ($Report.Mode -eq 'Editable' -or $Report.Mode -eq 'Both')
     foreach ($page in Get-InsightPages $Report) {
         $index++
         $name = $page.Name
-        if ($Report.Mode -eq 'Editable') {
+        $safeSheet = [Security.SecurityElement]::Escape($name)
+        $quotedSheet = "'" + $safeSheet.Replace("'", "''") + "'"
+        $repeatTitle = $false
+        if ($page.Kind -eq 'Editable') {
             $area = Write-EditableSheet $Archive $Report $page $index
             if ($page.Table -and !$page.IsSource) {
-                $types += "<Override PartName='/xl/tables/table$index.xml' ContentType='$typePrefix.spreadsheetml.table+xml'/>"
+                [void]$types.Append("<Override PartName='/xl/tables/table$index.xml' ContentType='$typePrefix.spreadsheetml.table+xml'/>")
             }
             if ($page.Graph) {
-                $types += "<Override PartName='/xl/drawings/drawing$index.xml' ContentType='$typePrefix.drawing+xml'/>"
-                $types += "<Override PartName='/xl/charts/chart$index.xml' ContentType='$typePrefix.drawingml.chart+xml'/>"
+                [void]$types.Append("<Override PartName='/xl/drawings/drawing$index.xml' ContentType='$typePrefix.drawing+xml'/>")
+                [void]$types.Append("<Override PartName='/xl/charts/chart$index.xml' ContentType='$typePrefix.drawingml.chart+xml'/>")
             }
+            if ($page.IsSource) { $repeatTitle = $true }
         }
-        elseif ($null -eq $page.Table) {
+        elseif ($page.Kind -eq 'Picture') {
             $area = Write-PictureSheet $Archive $Report $page $index $media
             if ($page.Blocks.Count) {
-                $types += "<Override PartName='/xl/drawings/drawing$index.xml' ContentType='$typePrefix.drawing+xml'/>"
+                [void]$types.Append("<Override PartName='/xl/drawings/drawing$index.xml' ContentType='$typePrefix.drawing+xml'/>")
             }
         }
         else {
             $area = Write-DetailSheet $Archive $page $index
+            $repeatTitle = $true
         }
-        $sheets += "<sheet name='$name' sheetId='$index' r:id='rId$index'/>"
-        $links += "<Relationship Id='rId$index' Type='$officeRel/worksheet' Target='worksheets/sheet$index.xml'/>"
-        $areas += "<definedName name='_xlnm.Print_Area' localSheetId='$($index - 1)'>'$name'!$area</definedName>"
-        $types += "<Override PartName='/xl/worksheets/sheet$index.xml' ContentType='$typePrefix.spreadsheetml.worksheet+xml'/>"
+        [void]$sheets.Append("<sheet name='$safeSheet' sheetId='$index' r:id='rId$index'/>")
+        [void]$links.Append("<Relationship Id='rId$index' Type='$officeRel/worksheet' Target='worksheets/sheet$index.xml'/>")
+        [void]$areas.Append("<definedName name='_xlnm.Print_Area' localSheetId='$($index - 1)'>$quotedSheet!$area</definedName>")
+        if ($repeatTitle) {
+            [void]$areas.Append("<definedName name='_xlnm.Print_Titles' localSheetId='$($index - 1)'>$quotedSheet!`$1:`$1</definedName>")
+        }
+        [void]$types.Append("<Override PartName='/xl/worksheets/sheet$index.xml' ContentType='$typePrefix.spreadsheetml.worksheet+xml'/>")
     }
     Write-BookEntry $Archive '[Content_Types].xml' @"
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -307,35 +483,37 @@ function Write-InsightPackage {
  <Default Extension="png" ContentType="image/png"/>
  <Override PartName="/xl/workbook.xml" ContentType="$typePrefix.spreadsheetml.sheet.main+xml"/>
  <Override PartName="/xl/styles.xml" ContentType="$typePrefix.spreadsheetml.styles+xml"/>
- $types
+ $($types.ToString())
 </Types>
 "@
     Write-BookEntry $Archive '_rels/.rels' "<Relationships xmlns='$packageRel'><Relationship Id='rId1' Type='$officeRel/officeDocument' Target='xl/workbook.xml'/></Relationships>"
     Write-BookEntry $Archive 'xl/workbook.xml' @"
 <workbook xmlns="$ss" xmlns:r="$officeRel">
  <workbookPr autoCompressPictures="0"/><bookViews><workbookView activeTab="0"/></bookViews>
- <sheets>$sheets</sheets><definedNames>$areas</definedNames>
+ <sheets>$($sheets.ToString())</sheets><definedNames>$($areas.ToString())</definedNames>
 </workbook>
 "@
-    Write-BookEntry $Archive 'xl/_rels/workbook.xml.rels' "<Relationships xmlns='$packageRel'>$links<Relationship Id='styles' Type='$officeRel/styles' Target='styles.xml'/></Relationships>"
-    $numFmts = $numberStyles = ''
+    Write-BookEntry $Archive 'xl/_rels/workbook.xml.rels' "<Relationships xmlns='$packageRel'>$($links.ToString())<Relationship Id='styles' Type='$officeRel/styles' Target='styles.xml'/></Relationships>"
+    $numFmts = [Text.StringBuilder]::new()
+    $numberStyles = [Text.StringBuilder]::new()
+    $numFmtsXml = ''
     $styleCount = 9
-    if ($Report.Mode -eq 'Editable') {
+    if ($hasEditable) {
         # 検証済みの桁数からのみ表示形式を生成し、入力中の書式文字を解釈させない。
         for ($digits = 0; $digits -le 14; $digits++) {
             $code = if ($digits) { '0.' + '0' * $digits } else { '0' }
             $format = 164 + $digits
-            $numFmts += "<numFmt numFmtId='$format' formatCode='$code'/>"
+            [void]$numFmts.Append("<numFmt numFmtId='$format' formatCode='$code'/>")
             foreach ($fill in 0, 4) {
-                $numberStyles += "<xf xfId='0' fontId='3' fillId='$fill' numFmtId='$format' applyNumberFormat='1' applyFont='1' applyFill='1' applyAlignment='1'><alignment horizontal='right' indent='1' vertical='center'/></xf>"
+                [void]$numberStyles.Append("<xf xfId='0' fontId='3' fillId='$fill' borderId='1' numFmtId='$format' applyNumberFormat='1' applyFont='1' applyFill='1' applyBorder='1' applyAlignment='1'><alignment horizontal='right' indent='1' vertical='center'/></xf>")
                 $styleCount++
             }
         }
-        $numFmts = "<numFmts count='15'>$numFmts</numFmts>"
+        $numFmtsXml = "<numFmts count='15'>$($numFmts.ToString())</numFmts>"
     }
     Write-BookEntry $Archive 'xl/styles.xml' @"
 <styleSheet xmlns="$ss">
- $numFmts
+ $numFmtsXml
  <fonts count="5">
   <font><sz val="11"/><name val="Calibri"/></font>
   <font><b/><sz val="16"/><color rgb="FF142E49"/><name val="Yu Gothic UI"/></font>
@@ -349,7 +527,11 @@ function Write-InsightPackage {
   <fill><patternFill patternType="solid"><fgColor rgb="FF164572"/></patternFill></fill>
   <fill><patternFill patternType="solid"><fgColor rgb="FFF1F6FA"/></patternFill></fill>
  </fills>
- <borders count="1"><border/></borders>
+ <borders count="3">
+  <border/>
+  <border><bottom style="thin"><color rgb="FFDCE4EC"/></bottom></border>
+  <border><bottom style="medium"><color rgb="FF0F3558"/></bottom></border>
+ </borders>
  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
  <cellXfs count="$styleCount">
   <xf xfId="0" fontId="0" fillId="0" borderId="0" numFmtId="0"/>
@@ -358,10 +540,10 @@ function Write-InsightPackage {
   <xf xfId="0" fillId="2" applyFill="1"/>
   <xf xfId="0" fontId="3" applyFont="1" applyAlignment="1"><alignment vertical="center" shrinkToFit="1"/></xf>
   <xf xfId="0" fontId="3" applyFont="1" applyAlignment="1"><alignment vertical="center" horizontal="right" shrinkToFit="1"/></xf>
-  <xf xfId="0" fontId="4" fillId="3" applyFill="1" applyFont="1" applyAlignment="1"><alignment vertical="center" horizontal="center" wrapText="1"/></xf>
-  <xf xfId="0" fontId="3" applyFont="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
-  <xf xfId="0" fontId="3" fillId="4" applyFill="1" applyFont="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
-  $numberStyles
+  <xf xfId="0" fontId="4" fillId="3" borderId="2" applyFill="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" horizontal="center" wrapText="1"/></xf>
+  <xf xfId="0" fontId="3" borderId="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" indent="1" wrapText="1"/></xf>
+  <xf xfId="0" fontId="3" fillId="4" borderId="1" applyFill="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" indent="1" wrapText="1"/></xf>
+  $($numberStyles.ToString())
  </cellXfs>
  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>
